@@ -109,13 +109,18 @@ def sincronizar(db: Supa, desde: str, hasta: str, api_key: str, origen: str = "c
                     logger.exception("no se pudo limpiar %s", tabla)
             raise
         res = {"nota": "aplicado (respuesta perdida)"}
-    # Clasificación: las reglas del portal (mapeo manual + nombre exacto) las aplica el portal cada 24h
-    # (`_sync_catalogo_diario` → reaplicar_mapeos). Acá: heredado por pago+servicio (en la función) y
-    # aprendido del historial por texto de servicio.
+    # Clasificación del lote recién aplicado (RPC ventas_clasificar_lote): reglas manuales del portal
+    # (mapeo_servicios_manual) + match exacto de nombre + historial consistente — mismo orden de
+    # precedencia que db.reaplicar_mapeos en el portal. Antes acá se llamaba ventas_clasificar_por_historial,
+    # que moría todas las noches por statement timeout (scan completo de ventas_items > 8s de PostgREST)
+    # y el error quedaba tragado: las ventas del día quedaban en Pendientes sin que nadie lo viera.
+    # Ahora la falla no aborta el lote (la data ya está aplicada) pero se registra y main() la cuenta
+    # como falla para que Railway marque la corrida.
     try:
-        res["clasificadas_por_historial"] = db.rpc("ventas_clasificar_por_historial", {"p_lote": lote})
-    except Exception:
-        logger.exception("clasificar_por_historial falló (quedan en Pendientes)")
+        res["clasificacion"] = db.rpc("ventas_clasificar_lote", {"p_lote": lote})
+    except Exception as e:
+        logger.exception("ventas_clasificar_lote falló: las ventas nuevas quedan en Pendientes hasta la próxima corrida")
+        res["clasificacion_error"] = str(e)[:300]
     res["lote_id"] = lote
     return res
 
@@ -140,7 +145,10 @@ def main(argv) -> int:
     for desde, hasta in lista:
         logger.info("### Sync Bellapiel %s → %s (parser %s) ###", desde, hasta, va.VERSION_PARSER)
         try:
-            logger.info("  resultado: %s", sincronizar(db, desde, hasta, ap))
+            res = sincronizar(db, desde, hasta, ap)
+            logger.info("  resultado: %s", res)
+            if res.get("clasificacion_error"):
+                fallas += 1
         except Exception as e:
             fallas += 1
             logger.error("  FALLÓ %s..%s — el período quedó como estaba: %s", desde, hasta, e)

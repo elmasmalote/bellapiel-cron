@@ -82,6 +82,22 @@ def test_rechazo_de_la_base_marca_abortado_y_limpia(monkeypatch):
     assert db.tablas["ventas_items_stg"] == []
 
 
+def test_clasificacion_fallida_no_aborta_pero_queda_registrada(monkeypatch):
+    monkeypatch.setattr(va, "fetch_payments", lambda *a, **k: ([_pago(1)], {}))
+    db = FakeDB()
+    rpc_orig = db.rpc
+
+    def rpc(fn, params):
+        if fn == "ventas_clasificar_lote":
+            raise RuntimeError("HTTP 500 timeout")
+        return rpc_orig(fn, params)
+
+    db.rpc = rpc
+    res = sync.sincronizar(db, "2026-11-01", "2026-11-30", "k")
+    assert db.tablas["ventas_sync_lotes"][0]["estado"] == "aplicado"   # la data quedó aplicada igual
+    assert "clasificacion_error" in res                                # y la falla queda visible
+
+
 def test_mes_sin_pagos_no_toca_nada(monkeypatch):
     monkeypatch.setattr(va, "fetch_payments", lambda *a, **k: ([], {}))
     db = FakeDB()
